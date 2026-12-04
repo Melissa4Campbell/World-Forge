@@ -1,7 +1,16 @@
 import json
 import os
 import tkinter as tk
+from datetime import datetime, timedelta
 from tkinter import messagebox
+
+import zmq
+
+# Each microservice runs in its own window. Worldkeeper only sends it messages through these ports.
+SEARCH_PORT = 5561
+NAME_PORT = 5575
+REMINDER_PORT = 5576
+EXPORT_PORT = 5577
 
 # The save file lives in the same folder as this program, so it is always found.
 FOLDER = os.path.dirname(os.path.abspath(__file__))
@@ -48,6 +57,100 @@ def handle_key(event):
     # Saves the characters when Ctrl+S is pressed. Windows reports the Control key as the number 4.
     if event.state & 4 and event.keysym.lower() == "s":
         save_characters()
+
+
+def send_request(port, request, wait):
+    # Sends one JSON request to a microservice and waits for the reply. Returns None if nothing answers.
+    socket = zmq.Context.instance().socket(zmq.REQ)
+    socket.setsockopt(zmq.RCVTIMEO, wait)
+    socket.setsockopt(zmq.LINGER, 0)
+    try:
+        socket.connect("tcp://127.0.0.1:" + str(port))
+        socket.send_string(json.dumps(request))
+        return json.loads(socket.recv_string())
+    except zmq.Again:
+        return None
+    finally:
+        socket.close()
+
+
+def show_traffic(service, port, request, reply):
+    # Prints the request and the reply in the PowerShell window.
+    print()
+    print("REQUEST to " + service + " on port " + str(port) + ": " + json.dumps(request))
+    print("REPLY from " + service + ": " + json.dumps(reply), flush=True)
+
+
+def ask_service(service, port, request):
+    # Asks a microservice for something and tells the writer if it did not work.
+    reply = send_request(port, request, 3000)
+    show_traffic(service, port, request, reply)
+    if reply is None:
+        messagebox.showinfo("No answer", "The " + service + " did not answer. Start it, then try again.")
+        return None
+    if reply["status"] != "ok":
+        messagebox.showinfo(service, reply["message"])
+        return None
+    return reply
+
+
+def search_characters(term):
+    # Asks the Search/Filter microservice for the characters that contain the search word.
+    term = term.strip()
+    if term == "":
+        show_character_list()
+        return
+    request = {"action": "search", "term": term, "records": characters}
+    reply = ask_service("Search/Filter service", SEARCH_PORT, request)
+    if reply is not None:
+        show_character_list(reply["results"], term)
+
+
+def suggest_names(name_box, suggestions):
+    # Asks the Name Generator microservice for five names. Clicking one puts it in the name box.
+    request = {"type": "character", "count": 5}
+    reply = ask_service("Name Generator", NAME_PORT, request)
+    if reply is None:
+        return
+    for widget in suggestions.winfo_children():
+        widget.destroy()
+    tk.Label(suggestions, text="Click one:").pack(side="left")
+    for name in reply["names"]:
+        def use_name(chosen=name):
+            name_box.delete(0, "end")
+            name_box.insert(0, chosen)
+        tk.Button(suggestions, text=name, command=use_name).pack(side="left", padx=3)
+
+
+def set_reminder(character, wait, result_label):
+    # Asks the Reminder microservice to save a reminder about this character.
+    due = (datetime.now() + wait).isoformat(timespec="seconds")
+    request = {"action": "create", "message": "Time to work on " + character["name"] + "!", "due": due}
+    reply = ask_service("Reminder service", REMINDER_PORT, request)
+    if reply is not None:
+        result_label.config(text="Reminder number " + str(reply["reminder_id"]) + " is saved.")
+
+
+def check_reminders():
+    # Every 5 seconds, asks the Reminder microservice if any reminder is due.
+    request = {"action": "due"}
+    reply = send_request(REMINDER_PORT, request, 500)
+    if reply is not None and reply["status"] == "ok" and reply["reminders"]:
+        show_traffic("Reminder service", REMINDER_PORT, request, reply)
+        messages = [reminder["message"] for reminder in reply["reminders"]]
+        messagebox.showinfo("Reminder", "\n".join(messages))
+    window.after(5000, check_reminders)
+
+
+def export_characters(file_format):
+    # Asks the Data Export microservice to save the characters as a CSV or text file.
+    if len(characters) == 0:
+        messagebox.showinfo("Nothing to export", "Add a character first, then export.")
+        return
+    request = {"format": file_format, "file_name": "my_characters", "records": characters}
+    reply = ask_service("Data Export service", EXPORT_PORT, request)
+    if reply is not None:
+        messagebox.showinfo("Export finished", "Your characters were saved to:\n" + reply["file_path"])
 
 
 def is_valid(data):
@@ -123,10 +226,10 @@ def show_welcome():
     tk.Label(content, text="Already know your way around? Click Characters in the menu above to skip this page.").pack()
 
 
-def show_names():
-    # Shows every character's name in the order they were added. Clicking a name opens its details.
+def show_names(shown):
+    # Shows the name of each character in the list given. Clicking a name opens its details.
     tk.Label(content, text="Click a name to see its description.").pack(anchor="w", padx=40, pady=5)
-    for character in characters:
+    for character in shown:
         tk.Button(content, text=character["name"], font=("Arial", 13), relief="flat", anchor="w",
                   fg="#1a4fa3", cursor="hand2", borderwidth=0, pady=0,
                   command=lambda c=character: show_details(c)).pack(anchor="w", padx=40, pady=1)
@@ -150,11 +253,20 @@ def show_details(character):
     tk.Label(content, text="DESCRIPTION", font=("Arial", 10, "bold")).pack(anchor="w", padx=40, pady=(15, 0))
     description = character["description"] or "No description was added."
     tk.Label(content, text=description, wraplength=600, justify="left").pack(anchor="w", padx=40, pady=5)
+    tk.Label(content, text="Remind me to work on this character:", font=("Arial", 10, "bold")).pack(anchor="w", padx=40, pady=(15, 0))
+    row = tk.Frame(content)
+    row.pack(anchor="w", padx=40, pady=5)
+    result_label = tk.Label(content, text="", fg="#1a4fa3")
+    for text, wait in [("In 10 seconds", timedelta(seconds=10)), ("In 1 hour", timedelta(hours=1)),
+                       ("Tomorrow", timedelta(days=1))]:
+        tk.Button(row, text=text,
+                  command=lambda w=wait: set_reminder(character, w, result_label)).pack(side="left", padx=(0, 8))
+    result_label.pack(anchor="w", padx=40)
     tk.Label(content, text="Click Back to Characters to return to your list.").pack(anchor="w", padx=40, pady=20)
 
 
-def show_character_list():
-    # Shows the Character List screen (screen 2).
+def show_character_list(found=None, term=""):
+    # Shows the Character List screen (screen 2). After a search, found holds the matching characters.
     clear_screen()
     tk.Label(content, text="My Characters", font=("Arial", 20)).pack(pady=20)
     buttons = tk.Frame(content)
@@ -163,10 +275,24 @@ def show_character_list():
     tk.Button(buttons, text="+ Add Character", bg="#1a4fa3", fg="white",
               command=show_add_character).pack(side="left")
     tk.Label(content, text="Save not working? Press Ctrl+S.").pack(anchor="e", padx=40)
+    tools = tk.Frame(content)
+    tools.pack(fill="x", padx=40, pady=8)
+    search_box = tk.Entry(tools, width=22)
+    search_box.insert(0, term)
+    search_box.pack(side="left")
+    search_box.bind("<Return>", lambda event: search_characters(search_box.get()))
+    tk.Button(tools, text="Search", command=lambda: search_characters(search_box.get())).pack(side="left", padx=5)
+    tk.Button(tools, text="Show All", command=show_character_list).pack(side="left")
+    tk.Button(tools, text="Export Text", command=lambda: export_characters("txt")).pack(side="right")
+    tk.Button(tools, text="Export CSV", command=lambda: export_characters("csv")).pack(side="right", padx=5)
     if len(characters) == 0:
         show_empty_message()
+    elif found is None:
+        show_names(characters)
+    elif len(found) == 0:
+        tk.Label(content, text="No characters match your search. Click Show All to see everyone.").pack(pady=10)
     else:
-        show_names()
+        show_names(found)
 
 
 def confirm_discard():
@@ -214,7 +340,13 @@ def show_add_character():
     tk.Label(content, text="Step 1: Type a name (required)", font=("Arial", 10, "bold")).pack(anchor="w", padx=40)
     name_box = tk.Entry(content, width=50)
     name_box.pack(anchor="w", padx=40, pady=3)
-    tk.Label(content, text="For example: Aria Windmere").pack(anchor="w", padx=40)
+    suggest_row = tk.Frame(content)
+    suggest_row.pack(anchor="w", padx=40)
+    suggestions = tk.Frame(suggest_row)
+    tk.Button(suggest_row, text="Suggest Names",
+              command=lambda: suggest_names(name_box, suggestions)).pack(side="left")
+    suggestions.pack(side="left", padx=8)
+    tk.Label(suggestions, text="For example: Aria Windmere").pack(side="left")
     error_label = tk.Label(content, text="", fg="red")
     error_label.pack(anchor="w", padx=40)
     tk.Label(content, text="Step 2: Type a description", font=("Arial", 10, "bold")).pack(anchor="w", padx=40)
@@ -251,4 +383,5 @@ window.bind("<Key>", handle_key)
 show_welcome()
 load_characters()
 update_status(True)
+window.after(5000, check_reminders)
 window.mainloop()
